@@ -9,15 +9,21 @@ import argparse
 import csv
 import json
 import math
+import re
+import select
 import socket
 import time
 from collections import deque
+from contextlib import ExitStack
 
 import matplotlib.pyplot as plt
 from matplotlib.animation import FuncAnimation
 
 
 FIELDS = ("ax", "ay", "az", "gx", "gy", "gz")
+DISCOVERY_PORT = 5006
+DISCOVERY_PROBE = re.compile(rb"BEATDANCE_DISCOVER_V1 ([0-9a-f]{8})")
+DISCOVERY_REPLY = b"BEATDANCE_RECEIVER_V1 "
 
 
 def main():
@@ -30,20 +36,33 @@ def main():
     if not (0 < args.port < 65536 and args.window > 0):
         parser.error("port must be 1..65535 and window must be > 0")
 
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.bind((args.bind, args.port))
-    sock.setblocking(False)
-    print(f"Listening for UDP JSON on {args.bind}:{args.port}")
-    print("Close the plot window to stop. Use Ctrl+C if necessary.")
+    with ExitStack() as resources:
+        def listen(port):
+            sock = resources.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            sock.bind((args.bind, port))
+            sock.setblocking(False)
+            return sock
 
-    csv_file = None
+        sock = listen(args.port)
+        sockets = [sock] if args.port == DISCOVERY_PORT else [listen(DISCOVERY_PORT), sock]
+        print(f"Listening for UDP JSON on {args.bind}:{args.port} (discovery on {DISCOVERY_PORT})")
+        print("Close the plot window to stop. Use Ctrl+C if necessary.")
+
+        csv_file = None
+        if args.csv:
+            csv_file = resources.enter_context(open(args.csv, "w", encoding="utf-8", newline=""))
+            print(f"Saving CSV to {args.csv}")
+        plot_stream(args, sock, sockets, csv_file)
+
+
+def plot_stream(args, sock, sockets, csv_file):
     csv_writer = None
-    if args.csv:
-        csv_file = open(args.csv, "w", encoding="utf-8", newline="")
+    if csv_file:
         csv_writer = csv.writer(csv_file)
         csv_writer.writerow(["pc_time", "device", "sender_ip", "seq", "t_ms",
                              "ax_g", "ay_g", "az_g", "gx_dps", "gy_dps", "gz_dps", "temp_c"])
-        print(f"Saving CSV to {args.csv}")
 
     ts = deque()
     values = {key: deque() for key in FIELDS}
@@ -76,12 +95,26 @@ def main():
         # Drain pending packets without blocking the GUI.
         for _ in range(400):
             try:
-                packet, addr = sock.recvfrom(4096)
-            except BlockingIOError:
-                break
+                readable, _, _ = select.select(sockets, [], [], 0)
+                if not readable:
+                    break
+                source = readable[0]
+                packet, addr = source.recvfrom(65535)
+            except (BlockingIOError, ConnectionResetError):
+                continue
             except OSError as exc:
                 print("Socket error:", exc)
                 break
+
+            probe = DISCOVERY_PROBE.fullmatch(packet)
+            if probe:
+                try:
+                    sock.sendto(DISCOVERY_REPLY + probe[1], addr)
+                except OSError:
+                    pass  # Discovery is retried by the device.
+                continue
+            if source is not sock:
+                continue
 
             try:
                 obj = json.loads(packet.decode("utf-8"))
@@ -152,14 +185,7 @@ def main():
 
     animation = FuncAnimation(fig, update, interval=50, blit=False,
                               cache_frame_data=False)
-    try:
-        plt.show()
-    finally:
-        # Keep animation referenced during plt.show(); close cleanly afterward.
-        del animation
-        sock.close()
-        if csv_file:
-            csv_file.close()
+    plt.show()
 
 
 if __name__ == "__main__":

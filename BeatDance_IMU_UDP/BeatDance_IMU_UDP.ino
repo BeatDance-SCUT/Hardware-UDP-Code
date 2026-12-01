@@ -11,14 +11,18 @@
 #include <Wire.h>
 #include <WiFi.h>
 #include <WiFiUdp.h>
+#include <esp_random.h>
 
-// ======= CHANGE THESE THREE ITEMS =======
+// ======= WI-FI SETTINGS =======
 const char *WIFI_SSID = "BeatDance-SCUT";
 const char *WIFI_PASSWORD = "test1234";
-const IPAddress PC_IP(10, 58, 46, 100);  // computer's LAN IPv4
-// ========================================
+// ==============================
 
-constexpr uint16_t PC_PORT = 5005;
+constexpr uint16_t DISCOVERY_PORT = 5006;
+constexpr uint32_t PROBE_INTERVAL_MS = 2000;
+constexpr uint32_t RECEIVER_TIMEOUT_MS = 6000;
+constexpr char PROBE_PREFIX[] = "BEATDANCE_DISCOVER_V1 ";
+constexpr char REPLY_PREFIX[] = "BEATDANCE_RECEIVER_V1 ";
 constexpr uint8_t SDA_PIN = 8;
 constexpr uint8_t SCL_PIN = 9;
 constexpr uint8_t IMU_ADDR = 0x68;
@@ -26,6 +30,12 @@ constexpr uint32_t SAMPLE_PERIOD_MS = 20;  // 50 Hz
 const char *DEVICE_ID = "esp32s3-imu-01";
 
 WiFiUDP udp;
+bool udpReady = false;
+IPAddress receiverIP;
+uint16_t receiverPort = 0;
+uint32_t lastProbeMs = 0;
+uint32_t lastReplyMs = 0;
+char expectedReply[sizeof(REPLY_PREFIX) + 8] = {};
 uint32_t sequenceNumber = 0;
 uint32_t lastSampleMs = 0;
 uint32_t lastWifiRetryMs = 0;
@@ -91,10 +101,13 @@ void maintainWiFi(uint32_t nowMs) {
   if (connected && !wasConnected) {
     Serial.print("Wi-Fi connected, ESP32 IP: ");
     Serial.println(WiFi.localIP());
-    Serial.print("Sending UDP to ");
-    Serial.print(PC_IP);
-    Serial.printf(":%u\n", PC_PORT);
+    Serial.println("Discovering BeatDance UDP receiver...");
+    lastProbeMs = nowMs - PROBE_INTERVAL_MS;
   } else if (!connected && wasConnected) {
+    udp.stop();
+    udpReady = false;
+    receiverPort = 0;
+    expectedReply[0] = '\0';
     Serial.println("Wi-Fi disconnected; reconnecting...");
   }
   wasConnected = connected;
@@ -103,6 +116,64 @@ void maintainWiFi(uint32_t nowMs) {
     lastWifiRetryMs = nowMs;
     WiFi.disconnect();
     WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  }
+}
+
+void maintainReceiver(uint32_t nowMs) {
+  if (!wasConnected) return;
+
+  if (receiverPort && nowMs - lastReplyMs >= RECEIVER_TIMEOUT_MS) {
+    receiverPort = 0;
+    expectedReply[0] = '\0';
+    lastProbeMs = nowMs - PROBE_INTERVAL_MS;
+    Serial.println("UDP receiver timed out; rediscovering...");
+  }
+
+  if (nowMs - lastProbeMs >= PROBE_INTERVAL_MS) {
+    lastProbeMs = nowMs;
+    // An ephemeral local port receives both discovery and keepalive replies.
+    if (!udpReady) udpReady = udp.begin(0);
+    if (!udpReady) return;
+
+    const unsigned long nonce = static_cast<unsigned long>(esp_random());
+    char probe[sizeof(PROBE_PREFIX) + 8];
+    snprintf(probe, sizeof(probe), "%s%08lx", PROBE_PREFIX, nonce);
+    snprintf(expectedReply, sizeof(expectedReply), "%s%08lx", REPLY_PREFIX, nonce);
+    IPAddress destination = receiverIP;
+    if (!receiverPort) {
+      destination = WiFi.localIP();
+      const IPAddress mask = WiFi.subnetMask();
+      for (int i = 0; i < 4; ++i) destination[i] |= static_cast<uint8_t>(~mask[i]);
+    }
+    if (udp.beginPacket(destination, receiverPort ? receiverPort : DISCOVERY_PORT)) {
+      udp.write(reinterpret_cast<const uint8_t *>(probe), sizeof(probe) - 1);
+      udp.endPacket();
+    }
+  }
+
+  if (!udpReady) return;
+  // Bound polling so incoming control traffic cannot delay IMU sampling indefinitely.
+  for (int i = 0; i < 4; ++i) {
+    if (udp.parsePacket() <= 0) break;
+    const IPAddress senderIP = udp.remoteIP();
+    const uint16_t senderPort = udp.remotePort();
+    char reply[sizeof(expectedReply) - 1];
+    const bool matches = (udp.available() == sizeof(reply) &&
+                          udp.read(reinterpret_cast<uint8_t *>(reply), sizeof(reply)) == sizeof(reply) &&
+                          expectedReply[0] && memcmp(reply, expectedReply, sizeof(reply)) == 0);
+    udp.clear();
+    if (!matches || !senderPort) continue;
+    if (receiverPort && (senderIP != receiverIP || senderPort != receiverPort)) continue;
+
+    if (!receiverPort) {
+      receiverIP = senderIP;
+      receiverPort = senderPort;
+      Serial.print("Sending UDP to ");
+      Serial.print(receiverIP);
+      Serial.printf(":%u\n", receiverPort);
+    }
+    lastReplyMs = nowMs;
+    expectedReply[0] = '\0';
   }
 }
 
@@ -128,9 +199,10 @@ void setup() {
 
 void loop() {
   const uint32_t now = millis();
-  maintainWiFi(now);
   if ((uint32_t)(now - lastSampleMs) < SAMPLE_PERIOD_MS) return;
   lastSampleMs = now;
+  maintainWiFi(now);
+  maintainReceiver(now);
 
   uint8_t raw[14];
   if (!readRegs(0x3B, raw, sizeof(raw))) {
@@ -147,9 +219,9 @@ void loop() {
   const float gy = readBE16(raw + 10) / 65.5f;
   const float gz = readBE16(raw + 12) / 65.5f;
 
-  // Increment for each acquired sample, even when Wi-Fi is disconnected.
+  // Increment for every acquired sample, including while waiting for a receiver.
   const uint32_t seq = sequenceNumber++;
-  if (WiFi.status() == WL_CONNECTED) {
+  if (receiverPort) {
     char payload[256];
     const int len = snprintf(
       payload, sizeof(payload),
@@ -162,7 +234,7 @@ void loop() {
       imuWhoAmI, ax, ay, az, gx, gy, gz, tempC
     );
     if (len > 0 && len < static_cast<int>(sizeof(payload)) &&
-        udp.beginPacket(PC_IP, PC_PORT)) {
+        udp.beginPacket(receiverIP, receiverPort)) {
       udp.write(reinterpret_cast<const uint8_t *>(payload), static_cast<size_t>(len));
       if (udp.endPacket()) ++sentCount;
     }
